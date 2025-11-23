@@ -1,0 +1,243 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+
+env:
+  AWS_REGION: us-east-1
+  IMAGE_REGISTRY: nexus.company.com
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  build:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Configure Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Read version from app-config.yaml
+        id: version
+        run: |
+          pip install pyyaml
+          python -c "import yaml; print(yaml.safe_load(open('app/app-config.yaml'))['metadata']['version'])" > version.txt
+          VERSION=$(cat version.txt)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Version: $VERSION"
+      
+      - name: Generate semantic version tag
+        id: semver
+        run: |
+          BASE_VERSION="${{ steps.version.outputs.version }}"
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          BRANCH_NAME=${GITHUB_REF#refs/heads/}
+          
+          if [ "${{ github.event_name }}" == "pull_request" ]; then
+            IMAGE_TAG="pr-${GITHUB_PR_NUMBER}-${SHORT_SHA}"
+          elif [ "$BRANCH_NAME" == "main" ]; then
+            IMAGE_TAG="${BASE_VERSION}-${SHORT_SHA}"
+          elif [ "$BRANCH_NAME" == "develop" ]; then
+            IMAGE_TAG="${BASE_VERSION}-dev-${SHORT_SHA}"
+          else
+            IMAGE_TAG="${BASE_VERSION}-${BRANCH_NAME}-${SHORT_SHA}"
+          fi
+          
+          echo "tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "Image tag: $IMAGE_TAG"
+      
+      - name: Log in to Nexus
+        run: |
+          echo "${{ secrets.NEXUS_PASSWORD }}" | docker login ${{ env.IMAGE_REGISTRY }} -u "${{ secrets.NEXUS_USERNAME }}" --password-stdin
+      
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          push: true
+          tags: |
+            ${{ env.IMAGE_REGISTRY }}/${{ github.event.repository.name }}:${{ steps.semver.outputs.tag }}
+            ${{ env.IMAGE_REGISTRY }}/${{ github.event.repository.name }}:latest
+          cache-from: type=registry,ref=${{ env.IMAGE_REGISTRY }}/${{ github.event.repository.name }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE_REGISTRY }}/${{ github.event.repository.name }}:buildcache,mode=max
+      
+      - name: Save image metadata
+        run: |
+          echo "IMAGE_TAG=${{ steps.semver.outputs.tag }}" >> $GITHUB_ENV
+          echo "IMAGE_NAME=${{ github.event.repository.name }}" >> $GITHUB_ENV
+
+  generate-manifests:
+    name: Generate ECS Manifests
+    needs: build
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Install dependencies
+        run: |
+          pip install -r pipeline/requirements.txt
+      
+      - name: Clone template repository
+        run: |
+          git clone --depth 1 ${{ secrets.TEMPLATE_REPO_URL }} templates-repo
+          cd templates-repo
+          git checkout ${{ secrets.TEMPLATE_VERSION || 'main' }}
+          cd ..
+          echo "TEMPLATE_REPO_PATH=$(pwd)/templates-repo" >> $GITHUB_ENV
+          echo "TEMPLATE_VERSION=$(cd templates-repo && git describe --tags --always)" >> $GITHUB_ENV
+      
+      - name: Determine environment
+        id: env
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            ENV="${{ github.event.inputs.environment }}"
+          elif [ "${{ github.ref }}" == "refs/heads/main" ]; then
+            ENV="prod"
+          else
+            ENV="dev"
+          fi
+          echo "environment=$ENV" >> $GITHUB_OUTPUT
+      
+      - name: Load system configuration
+        id: system-config
+        run: |
+          # In a real scenario, these would come from secrets or a config service
+          # For now, we'll use defaults that should be overridden
+          echo "CLUSTER_ARN=${{ secrets.CLUSTER_ARN }}" >> $GITHUB_ENV
+          echo "EXECUTION_ROLE_ARN=${{ secrets.EXECUTION_ROLE_ARN }}" >> $GITHUB_ENV
+          echo "TASK_ROLE_ARN=${{ secrets.TASK_ROLE_ARN }}" >> $GITHUB_ENV
+          echo "EVENTBRIDGE_ROLE_ARN=${{ secrets.EVENTBRIDGE_ROLE_ARN }}" >> $GITHUB_ENV
+          echo "SUBNETS=${{ secrets.SUBNETS }}" >> $GITHUB_ENV
+          echo "SECURITY_GROUPS=${{ secrets.SECURITY_GROUPS }}" >> $GITHUB_ENV
+      
+      - name: Generate task definitions
+        env:
+          ENVIRONMENT: ${{ steps.env.outputs.environment }}
+          NAMESPACE: default
+          AWS_REGION: ${{ env.AWS_REGION }}
+          IMAGE_REGISTRY: ${{ env.IMAGE_REGISTRY }}
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+          CLUSTER_ARN: ${{ env.CLUSTER_ARN }}
+          EXECUTION_ROLE_ARN: ${{ env.EXECUTION_ROLE_ARN }}
+          TASK_ROLE_ARN: ${{ env.TASK_ROLE_ARN }}
+          EVENTBRIDGE_ROLE_ARN: ${{ env.EVENTBRIDGE_ROLE_ARN }}
+          SUBNETS: ${{ env.SUBNETS }}
+          SECURITY_GROUPS: ${{ env.SECURITY_GROUPS }}
+          LAUNCH_TYPE: FARGATE
+          NETWORK_MODE: awsvpc
+          ASSIGN_PUBLIC_IP: DISABLED
+        run: |
+          python pipeline/template-engine.py \
+            --app-config app/app-config.yaml \
+            --output-dir generated/${{ steps.env.outputs.environment }} \
+            --template-repo ${{ secrets.TEMPLATE_REPO_URL }} \
+            --template-version ${{ secrets.TEMPLATE_VERSION || 'main' }} \
+            --octopus-format
+      
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: ecs-manifests-${{ steps.env.outputs.environment }}
+          path: generated/${{ steps.env.outputs.environment }}/
+
+  deploy:
+    name: Deploy to ECS
+    needs: [build, generate-manifests]
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    environment: ${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'prod' || 'dev') }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Download artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: ecs-manifests-${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'prod' || 'dev') }}
+          path: generated/
+      
+      - name: Set up Python for deployment
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Register ECS task definition
+        run: |
+          pip install pyyaml
+          APP_NAME=$(python -c "import yaml; print(yaml.safe_load(open('app/app-config.yaml'))['metadata']['name'])")
+          ENV="${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'prod' || 'dev') }}"
+          
+          aws ecs register-task-definition \
+            --cli-input-json file://generated/$ENV/${APP_NAME}-task-definition.json \
+            --region ${{ env.AWS_REGION }}
+      
+      - name: Create/Update EventBridge rule (if scheduled)
+        run: |
+          pip install pyyaml jq
+          APP_NAME=$(python -c "import yaml; print(yaml.safe_load(open('app/app-config.yaml'))['metadata']['name'])")
+          ENV="${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'prod' || 'dev') }}"
+          
+          if [ -f "generated/$ENV/${APP_NAME}-eventbridge-rule.json" ]; then
+            aws events put-rule \
+              --cli-input-json file://generated/$ENV/${APP_NAME}-eventbridge-rule.json \
+              --region ${{ env.AWS_REGION }}
+            
+            # Update the target
+            TARGET_JSON=$(cat generated/$ENV/${APP_NAME}-eventbridge-rule.json | jq '.spec.targets[0]')
+            aws events put-targets \
+              --rule ${APP_NAME}-${ENV} \
+              --targets "$TARGET_JSON" \
+              --region ${{ env.AWS_REGION }}
+          fi
+      
+      - name: Deployment summary
+        run: |
+          pip install pyyaml
+          APP_NAME=$(python -c "import yaml; print(yaml.safe_load(open('app/app-config.yaml'))['metadata']['name'])")
+          ENV="${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'prod' || 'dev') }}"
+          echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Application**: $APP_NAME" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: $ENV" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image Tag**: ${{ env.IMAGE_TAG }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Status**: ✅ Deployed successfully" >> $GITHUB_STEP_SUMMARY
+

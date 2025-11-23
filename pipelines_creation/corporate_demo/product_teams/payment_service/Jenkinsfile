@@ -1,0 +1,105 @@
+pipeline {
+    agent any
+    
+    environment {
+        // Global variables
+        APP_NAME = "payment_service"
+        ECR_REGISTRY = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
+        // In real life, this would be the build number or git commit hash
+        IMAGE_TAG = "v${env.BUILD_NUMBER}" 
+    }
+
+    stages {
+        stage('Checkout Shared Tools') {
+            steps {
+                script {
+                    echo "Cloning platform_infra repository..."
+                    // CRITICAL: In Jenkins, we checkout the tools repo into a SUBDIRECTORY
+                    // dir('platform_infra_tools') {
+                    //     git url: 'git@bitbucket.org:company/platform_infra.git', branch: 'main'
+                    // }
+                    
+                    // For this demo, we simulate this by copying the folder from our local structure
+                    // In real life, the 'dir' block above does this for you.
+                    sh "mkdir -p platform_infra_tools"
+                    sh "cp -r ../../platform_infra/shared_pipeline_tools platform_infra_tools/"
+                }
+            }
+        }
+
+        stage('Prepare Environment') {
+            steps {
+                script {
+                    echo "Installing dependencies..."
+                    sh "pip install uv"
+                }
+            }
+        }
+
+        stage('Generate Artifacts') {
+            steps {
+                script {
+                    echo "Running Pipeline Orchestrator..."
+                    // Now we reference the script inside the CHECKED OUT folder
+                    // The path is now relative to the workspace root
+                    
+                    sh "uv run --with jinja2 --with toml ./platform_infra_tools/shared_pipeline_tools/pipeline_orchestrator.py ."
+                }
+            }
+        }
+
+        stage('Build & Push Image') {
+            steps {
+                script {
+                    echo "Building Docker Image..."
+                    // Build the image using the Dockerfile in the current directory
+                    sh "docker build -t ${ECR_REGISTRY}/${APP_NAME}:${IMAGE_TAG} ."
+                    
+                    // Push to ECR (commented out for demo)
+                    // sh "docker push ${ECR_REGISTRY}/${APP_NAME}:${IMAGE_TAG}"
+                }
+            }
+        }
+
+        stage('Package for Octopus') {
+            steps {
+                script {
+                    echo "Packaging Task Definition..."
+                    // Octopus loves packages (Zip/Nuget). We zip the JSON file.
+                    // This package becomes the "Configuration Artifact" for the deployment.
+                    sh "zip ${APP_NAME}.${IMAGE_TAG}.zip task-definition.json"
+                }
+            }
+        }
+
+        stage('Deploy to Octopus') {
+            steps {
+                script {
+                    echo "Pushing to Octopus..."
+                    // 1. Push the package to Octopus Built-in Feed
+                    // sh "octo push --package ${APP_NAME}.${IMAGE_TAG}.zip --server https://octopus.example.com --apiKey API-KEY"
+
+                    echo "Creating Release..."
+                    // 2. Create a release using the package version and the Docker image version
+                    // sh """
+                    // octo create-release \
+                    //     --project ${APP_NAME} \
+                    //     --version ${IMAGE_TAG} \
+                    //     --package ${APP_NAME}:${IMAGE_TAG} \
+                    //     --server https://octopus.example.com \
+                    //     --apiKey API-KEY \
+                    //     --deployto Development
+                    // """
+                }
+            }
+        }
+
+        stage('Publish Deployment Artifacts') {
+            steps {
+                echo "Archiving Task Definition..."
+                // Archive the generated JSON so Octopus/Deployer can pick it up
+                archiveArtifacts artifacts: 'task-definition.json', fingerprint: true
+            }
+        }
+    }
+}

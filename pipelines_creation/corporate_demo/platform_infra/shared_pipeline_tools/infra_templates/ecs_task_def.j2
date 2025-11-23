@@ -1,0 +1,79 @@
+{
+    "family": "{{ app_name }}",
+    "networkMode": "awsvpc",
+    "requiresCompatibilities": [
+        "FARGATE"
+    ],
+    "cpu": "{{ cpu }}",
+    "memory": "{{ memory }}",
+    "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ecsTaskExecutionRole",
+    "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/{{ app_name }}-task-role",
+    "containerDefinitions": [
+        {
+            "name": "{{ app_name }}",
+            "image": "{{ image_uri }}",
+            "essential": true,
+            {% if deployment_type == 'service' %}
+            "portMappings": [
+                {
+                    "containerPort": 80,
+                    "hostPort": 80,
+                    "protocol": "tcp"
+                }
+            ],
+            {% endif %}
+            "secrets": [
+                {% if secrets %}
+                {% for key, value in secrets.items() %}
+                {
+                    "name": "{{ key }}",
+                    "valueFrom": "{{ value }}"
+                }{% if not loop.last %},{% endif %}
+                {% endfor %}
+                {% endif %}
+            ],
+            "environment": [
+                {% if env_vars %}
+                {% for key, value in env_vars.items() %}
+                {
+                    "name": "{{ key }}",
+                    "value": "{{ value }}"
+                },
+                {% endfor %}
+                {% endif %}
+                {
+                    "name": "APP_ENV",
+                    "value": "production"
+                },
+                {
+                    "name": "APP_LOG_LEVEL",
+                    "value": "{{ log_level }}"
+                }
+            ],
+            "logConfiguration": {
+                "logDriver": "awslogs",
+                "options": {
+                    "awslogs-group": "/ecs/{{ app_name }}",
+                    "awslogs-region": "#{AWS_REGION}",
+                    "awslogs-stream-prefix": "ecs"
+                }
+            }
+        },
+        {
+            "name": "datadog-agent",
+            "image": "public.ecr.aws/datadog/agent:latest",
+            "essential": true,
+            "environment": [
+                {
+                    "name": "DD_API_KEY",
+                    "value": "secret_key_placeholder"
+                },
+                {
+                    "name": "ECS_FARGATE",
+                    "value": "true"
+                }
+            ],
+            "memoryReservation": 256
+        }
+    ]
+}

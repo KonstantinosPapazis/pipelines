@@ -1,0 +1,20 @@
+[project]
+name = "demo-app"
+version = "0.1.0"
+description = "A demo app to list S3 buckets"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "boto3",
+]
+[tool.pipeline]
+deployment_type = "cron"
+log_level = "DEBUG"
+
+[tool.pipeline.env]
+DB_HOST = "#{DB_HOST}" # Octopus Variable (Scoped by Region/Env)
+API_KEY = "#{Octopus.ApiKey}" # Placeholder for Octopus
+
+[tool.pipeline.secrets]
+DB_PASSWORD = "#{MyDatabaseSecretArn}" # Octopus will replace this with the ARN
+API_TOKEN = "arn:aws:secretsmanager:us-east-1:123:secret:my-token" # Hardcoded ARN example

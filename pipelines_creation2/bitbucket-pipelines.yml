@@ -1,0 +1,178 @@
+image: atlassian/default-image:3
+
+definitions:
+  steps:
+    - step: &build
+        name: Build Docker Image
+        services:
+          - docker
+        script:
+          - export IMAGE_NAME=$(echo $BITBUCKET_REPO_SLUG | tr '[:upper:]' '[:lower:]')
+          - export SHORT_SHA=$(echo $BITBUCKET_COMMIT | cut -c1-7)
+          - export BRANCH_NAME=$(echo $BITBUCKET_BRANCH | tr '/' '-')
+          
+          # Determine environment
+          - |
+            if [ "$BITBUCKET_BRANCH" == "main" ]; then
+              export ENVIRONMENT="prod"
+              export IMAGE_TAG="${IMAGE_NAME}:${SHORT_SHA}"
+            elif [ "$BITBUCKET_BRANCH" == "develop" ]; then
+              export ENVIRONMENT="dev"
+              export IMAGE_TAG="${IMAGE_NAME}:dev-${SHORT_SHA}"
+            else
+              export ENVIRONMENT="dev"
+              export IMAGE_TAG="${IMAGE_NAME}:${BRANCH_NAME}-${SHORT_SHA}"
+            fi
+          
+          # Read version from app-config.yaml
+          - apt-get update && apt-get install -y yq
+          - export BASE_VERSION=$(yq eval '.metadata.version' app/app-config.yaml)
+          - export IMAGE_TAG="${IMAGE_NAME}:${BASE_VERSION}-${SHORT_SHA}"
+          
+          # Build and push Docker image
+          - docker build -t $NEXUS_REGISTRY/$IMAGE_TAG ./app
+          - docker build -t $NEXUS_REGISTRY/${IMAGE_NAME}:latest ./app
+          - echo $NEXUS_PASSWORD | docker login $NEXUS_REGISTRY -u $NEXUS_USERNAME --password-stdin
+          - docker push $NEXUS_REGISTRY/$IMAGE_TAG
+          - docker push $NEXUS_REGISTRY/${IMAGE_NAME}:latest
+          
+          # Save metadata
+          - echo "IMAGE_TAG=$IMAGE_TAG" >> build.env
+          - echo "ENVIRONMENT=$ENVIRONMENT" >> build.env
+        artifacts:
+          - build.env
+    
+    - step: &generate-manifests
+        name: Generate ECS Manifests
+        script:
+          - apt-get update && apt-get install -y python3 python3-pip yq git
+          - pip3 install -r pipeline/requirements.txt
+          
+          # Load build metadata
+          - export $(cat build.env | xargs)
+          
+          # Clone template repository
+          - |
+            git clone --depth 1 $TEMPLATE_REPO_URL templates-repo
+            cd templates-repo
+            git checkout ${TEMPLATE_VERSION:-main}
+            cd ..
+            export TEMPLATE_VERSION=$(cd templates-repo && git describe --tags --always 2>/dev/null || echo ${TEMPLATE_VERSION:-main})
+          
+          # Set system configuration from Bitbucket variables
+          - export AWS_REGION=${AWS_REGION:-us-east-1}
+          - export CLUSTER_ARN=$CLUSTER_ARN
+          - export EXECUTION_ROLE_ARN=$EXECUTION_ROLE_ARN
+          - export TASK_ROLE_ARN=$TASK_ROLE_ARN
+          - export EVENTBRIDGE_ROLE_ARN=$EVENTBRIDGE_ROLE_ARN
+          - export SUBNETS=$SUBNETS
+          - export SECURITY_GROUPS=$SECURITY_GROUPS
+          - export IMAGE_REGISTRY=$NEXUS_REGISTRY
+          - export IMAGE_TAG=$IMAGE_TAG
+          - export ENVIRONMENT=$ENVIRONMENT
+          
+          # Generate task definitions (with Octopus format)
+          - python3 pipeline/template-engine.py \
+              --app-config app/app-config.yaml \
+              --output-dir generated/$ENVIRONMENT \
+              --template-repo $TEMPLATE_REPO_URL \
+              --template-version $TEMPLATE_VERSION \
+              --octopus-format
+          
+          # Upload artifacts
+          - tar -czf ecs-manifests-$ENVIRONMENT.tar.gz -C generated/$ENVIRONMENT .
+        artifacts:
+          - ecs-manifests-*.tar.gz
+    
+    - step: &deploy-dev
+        name: Deploy to Dev
+        deployment: dev
+        script:
+          - apt-get update && apt-get install -y python3 python3-pip awscli yq
+          - pip3 install -r pipeline/requirements.txt
+          
+          # Configure AWS credentials
+          - aws configure set aws_access_key_id $AWS_ACCESS_KEY_ID
+          - aws configure set aws_secret_access_key $AWS_SECRET_ACCESS_KEY
+          - aws configure set default.region ${AWS_REGION:-us-east-1}
+          
+          # Extract artifacts
+          - tar -xzf ecs-manifests-dev.tar.gz -C generated/dev
+          
+          # Get app name
+          - export APP_NAME=$(yq eval '.metadata.name' app/app-config.yaml)
+          
+          # Register task definition
+          - aws ecs register-task-definition \
+              --cli-input-json file://generated/dev/${APP_NAME}-task-definition.json \
+              --region ${AWS_REGION:-us-east-1}
+          
+          # Create/Update EventBridge rule if scheduled
+          - |
+            if [ -f "generated/dev/${APP_NAME}-eventbridge-rule.json" ]; then
+              aws events put-rule \
+                --cli-input-json file://generated/dev/${APP_NAME}-eventbridge-rule.json \
+                --region ${AWS_REGION:-us-east-1} || true
+              
+              TARGET_JSON=$(cat generated/dev/${APP_NAME}-eventbridge-rule.json | jq '.spec.targets[0]')
+              aws events put-targets \
+                --rule ${APP_NAME}-dev \
+                --targets "$TARGET_JSON" \
+                --region ${AWS_REGION:-us-east-1}
+            fi
+    
+    - step: &deploy-prod
+        name: Deploy to Production
+        deployment: production
+        script:
+          - apt-get update && apt-get install -y python3 python3-pip awscli yq
+          - pip3 install -r pipeline/requirements.txt
+          
+          # Configure AWS credentials
+          - aws configure set aws_access_key_id $AWS_ACCESS_KEY_ID
+          - aws configure set aws_secret_access_key $AWS_SECRET_ACCESS_KEY
+          - aws configure set default.region ${AWS_REGION:-us-east-1}
+          
+          # Extract artifacts
+          - tar -xzf ecs-manifests-prod.tar.gz -C generated/prod
+          
+          # Get app name
+          - export APP_NAME=$(yq eval '.metadata.name' app/app-config.yaml)
+          
+          # Register task definition
+          - aws ecs register-task-definition \
+              --cli-input-json file://generated/prod/${APP_NAME}-task-definition.json \
+              --region ${AWS_REGION:-us-east-1}
+          
+          # Create/Update EventBridge rule if scheduled
+          - |
+            if [ -f "generated/prod/${APP_NAME}-eventbridge-rule.json" ]; then
+              aws events put-rule \
+                --cli-input-json file://generated/prod/${APP_NAME}-eventbridge-rule.json \
+                --region ${AWS_REGION:-us-east-1} || true
+              
+              TARGET_JSON=$(cat generated/prod/${APP_NAME}-eventbridge-rule.json | jq '.spec.targets[0]')
+              aws events put-targets \
+                --rule ${APP_NAME}-prod \
+                --targets "$TARGET_JSON" \
+                --region ${AWS_REGION:-us-east-1}
+            fi
+
+pipelines:
+  default:
+    - step: *build
+    - step: *generate-manifests
+    - step: *deploy-dev
+  
+  branches:
+    main:
+      - step: *build
+      - step: *generate-manifests
+      - step: *deploy-prod
+  
+  pull-requests:
+    '**':
+      - step: *build
+      - step: *generate-manifests
+      # Don't deploy on PRs, just validate
+

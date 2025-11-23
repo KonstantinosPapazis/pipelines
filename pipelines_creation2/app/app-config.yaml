@@ -1,0 +1,54 @@
+# Application Configuration
+# This file defines the application requirements and is used by the templating system
+# Developers only need to modify this file
+
+metadata:
+  name: s3-bucket-counter
+  version: "1.0.0"
+  description: "Counts S3 buckets in AWS account"
+
+application:
+  # Docker image configuration
+  dockerfile: Dockerfile
+  build_context: .
+  
+  # Application runtime
+  runtime:
+    type: python
+    version: "3.11"
+  
+  # Resource requirements
+  resources:
+    cpu: 256      # CPU units (256 = 0.25 vCPU)
+    memory: 512   # Memory in MB
+  
+  # Environment variables (these are developer-defined)
+  env:
+    - name: LIST_BUCKET_NAMES
+      value: "false"
+      description: "Whether to list bucket names in output"
+  
+  # IAM permissions required (for validation)
+  iam_permissions:
+    - s3:ListAllMyBuckets
+    - sts:GetCallerIdentity
+
+# Task scheduling (for ECS scheduled tasks)
+schedule:
+  enabled: true
+  rule_name: s3-bucket-counter-weekly
+  schedule_expression: "cron(0 2 ? * SUN *)"  # Every Sunday at 2 AM UTC
+  description: "Run once per week to count S3 buckets"
+
+# Health check configuration
+healthcheck:
+  enabled: false  # For scheduled tasks, health checks are typically not needed
+
+# Logging configuration
+logging:
+  driver: awslogs
+  options:
+    awslogs-group: "/ecs/s3-bucket-counter"
+    awslogs-region: "us-east-1"
+    awslogs-stream-prefix: "ecs"
+

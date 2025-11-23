@@ -1,0 +1,81 @@
+{
+    "family": "",
+    "networkMode": "awsvpc",
+    "requiresCompatibilities": [
+        "FARGATE"
+    ],
+    "cpu": "256",
+    "memory": "512",
+    "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ecsTaskExecutionRole",
+    "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/-task-role",
+    "containerDefinitions": [
+        {
+            "name": "",
+            "image": "PLACEHOLDER_IMAGE_URI",
+            "essential": true,
+            
+            "secrets": [
+                
+                
+                {
+                    "name": "DB_PASSWORD",
+                    "valueFrom": "#{MyDatabaseSecretArn}"
+                },
+                
+                {
+                    "name": "API_TOKEN",
+                    "valueFrom": "arn:aws:secretsmanager:us-east-1:123:secret:my-token"
+                }
+                
+                
+            ],
+            "environment": [
+                
+                
+                {
+                    "name": "DB_HOST",
+                    "value": "#{DB_HOST}"
+                },
+                
+                {
+                    "name": "API_KEY",
+                    "value": "#{Octopus.ApiKey}"
+                },
+                
+                
+                {
+                    "name": "APP_ENV",
+                    "value": "production"
+                },
+                {
+                    "name": "APP_LOG_LEVEL",
+                    "value": "DEBUG"
+                }
+            ],
+            "logConfiguration": {
+                "logDriver": "awslogs",
+                "options": {
+                    "awslogs-group": "/ecs/",
+                    "awslogs-region": "#{AWS_REGION}",
+                    "awslogs-stream-prefix": "ecs"
+                }
+            }
+        },
+        {
+            "name": "datadog-agent",
+            "image": "public.ecr.aws/datadog/agent:latest",
+            "essential": true,
+            "environment": [
+                {
+                    "name": "DD_API_KEY",
+                    "value": "secret_key_placeholder"
+                },
+                {
+                    "name": "ECS_FARGATE",
+                    "value": "true"
+                }
+            ],
+            "memoryReservation": 256
+        }
+    ]
+}

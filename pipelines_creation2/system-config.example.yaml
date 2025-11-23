@@ -1,0 +1,49 @@
+# System Configuration Example
+# This file shows what system-level configuration looks like
+# In production, these values come from:
+# 1. CI/CD pipeline environment variables
+# 2. Secrets management (AWS Secrets Manager, HashiCorp Vault, etc.)
+# 3. Infrastructure repository (Terraform outputs)
+
+environment: dev
+namespace: default
+awsRegion: us-east-1
+
+# Image registry configuration
+imageRegistry: nexus.company.com
+imageTag: latest  # Overridden by CI/CD pipeline
+
+# ECS Cluster configuration
+clusterArn: arn:aws:ecs:us-east-1:123456789012:cluster/my-cluster
+
+# IAM Roles (managed by Terraform in infrastructure repo)
+executionRoleArn: arn:aws:iam::123456789012:role/ecsTaskExecutionRole
+taskRoleArn: arn:aws:iam::123456789012:role/ecsTaskRole
+eventBridgeRoleArn: arn:aws:iam::123456789012:role/ecsEventsRole
+
+# Network configuration (from Terraform outputs)
+subnets:
+  - subnet-12345678
+  - subnet-87654321
+securityGroups:
+  - sg-12345678
+assignPublicIp: DISABLED  # or ENABLED
+
+# Launch configuration
+launchType: FARGATE
+networkMode: awsvpc
+stopTimeout: 30
+
+# Additional system environment variables
+env:
+  - name: LOG_LEVEL
+    value: INFO
+  - name: METRICS_ENABLED
+    value: "true"
+
+# Additional tags
+additionalTags:
+  Team: Platform
+  CostCenter: Engineering
+  Project: Infrastructure
+
